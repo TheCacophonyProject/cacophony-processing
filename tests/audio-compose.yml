@@ -1,3 +1,5 @@
+name: processing-test-audio
+
 services:
   audioTest:
     image: ubuntu

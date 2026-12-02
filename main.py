@@ -118,8 +118,6 @@ def main():
 
 
 def run_with_api(api, conf, exit_on_finished=False):
-    start_time = time.time()
-
     logger.info("Sleep seconds set to %s", SLEEP_SECS)
     Processor.api = api
     processors = Processors()
@@ -129,6 +127,21 @@ def run_with_api(api, conf, exit_on_finished=False):
         conf,
         conf.audio_analysis_workers + conf.thermal_track_analyse_workers,
     )
+    try:
+        _run(conf, processors, workers, exit_on_finished)
+    finally:
+        # always release worker processes and the log listener thread, otherwise
+        # they can still be writing to stderr during interpreter shutdown
+        workers.pool.stop()
+        workers.pool.join()
+        if exit_on_finished:
+            for processor in processors:
+                processor.stop()
+        logs.stop_master()
+
+
+def _run(conf, processors, workers, exit_on_finished):
+    start_time = time.time()
     # to be handled enfore that we either run as reprocessing instance or normal
     if conf.reprocess:
         logger.info("Running reprocess workers")
@@ -214,11 +227,7 @@ def run_with_api(api, conf, exit_on_finished=False):
         if workers.in_use == 0:
             if exit_on_finished:
                 logger.info("Finished jobs")
-                workers.pool.stop()
-                workers.pool.join()
-                for process in processors:
-                    process.stop()
-                break
+                return
             if (
                 conf.restart_after is not None
                 and (time.time() - start_time) > conf.restart_after

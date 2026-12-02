@@ -31,7 +31,8 @@ jobs:
 
       - name: Run tests
         run: |
-            pip install pytest
+            pip install pytest pytest-timeout
+            pytest -s -m "not integration"
 
   pex-build:
     name: Build distribution 📦

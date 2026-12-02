@@ -1,18 +1,52 @@
+import datetime
 import logging
-import processing
-
-import datetime
 import threading
-from main import run_with_api
-import datetime
 import time
 
+import pytest
+
+import processing
+from main import run_with_api
+
 REC_ID = 1
+# upper bound for anything we wait on, docker startup/pulls can be slow in CI
+WAIT_TIMEOUT = 300
+
+
+def wait_for(condition, timeout=WAIT_TIMEOUT, interval=0.1, message="condition"):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return
+        time.sleep(interval)
+    raise TimeoutError(f"Timed out after {timeout}s waiting for {message}")
+
+
+class RunThread(threading.Thread):
+    """Runs run_with_api in a daemon thread and keeps any exception it raises"""
+
+    def __init__(self, api, conf):
+        super().__init__(daemon=True)
+        self.api = api
+        self.conf = conf
+        self.error = None
+
+    def run(self):
+        try:
+            run_with_api(self.api, self.conf, exit_on_finished=True)
+        except BaseException as e:
+            self.error = e
+            raise
+
+    def finish(self, timeout=WAIT_TIMEOUT):
+        self.join(timeout)
+        assert not self.is_alive(), f"run_with_api did not finish within {timeout}s"
+        if self.error is not None:
+            raise self.error
 
 
 def test_docker_pool():
     conf = processing.Config.load("./tests/processing_test.yaml")
-    jobs = {}
     jobs = {
         "thermalRaw": {
             "trackAndAnalyse": [get_thermal_rec(), get_thermal_rec(), get_thermal_rec()]
@@ -28,8 +62,7 @@ def test_failed_mime_type():
     conf = processing.Config.load("./tests/processing_test.yaml")
     test_rec = get_audio_rec()
     test_rec["recording"]["rawMimeType"] = "m4p"
-    jobs = {}
-    jobs["audio"] = {"analyse": [test_rec]}
+    jobs = {"audio": {"analyse": [test_rec]}}
     api = TestAPI(jobs)
     logging.info("Running with jobs %s config %s", jobs, conf)
     run_with_api(api, conf, exit_on_finished=True)
@@ -44,7 +77,7 @@ def test_duplicate_recordings():
     test_rec = get_thermal_rec()
     test_rec_2 = get_thermal_rec()
     test_rec_2["recording"]["id"] = test_rec["recording"]["id"]
-    jobs = {"thermalRaw": {"trackAndAnalyse": [test_rec, test_rec]}}
+    jobs = {"thermalRaw": {"trackAndAnalyse": [test_rec, test_rec_2]}}
     api = TestAPI(jobs)
     logging.info("Running with jobs %s config %s", jobs, conf)
     run_with_api(api, conf, exit_on_finished=True)
@@ -54,50 +87,35 @@ def test_duplicate_recordings():
     assert api.finished[0]["success"], "Job should of suceeded"
 
 
+@pytest.mark.integration
 def test_normal_operation():
-    # 2 thermal recoridngs and no audio, with only 1 thread for audio and 1 for thermal allows both thermals to run borrowing audios worker
+    # 1 audio and 2 thermal recordings, with 1 audio worker and 1 thermal worker.
+    # audio and one thermal run straight away, the second thermal has to wait
+    # until one of them finishes (audio has no spare worker to lend)
+    # uses the real classifier/audio-analysis docker images
     conf = processing.Config.load("./tests/processing_test_docker_images.yaml")
     jobs = {
-        "thermalRaw": {
-            "trackAndAnalyse": [get_thermal_rec(), get_thermal_rec()],
-        },
+        "thermalRaw": {"trackAndAnalyse": [get_thermal_rec(), get_thermal_rec()]},
+        "audio": {"analyse": [get_audio_rec()]},
     }
-    jobs["audio"] = {"analyse": [get_audio_rec()]}
-
     api = TestAPI(jobs)
     logging.info("Running with jobs %s config %s", jobs, conf)
-    t = threading.Thread(
-        target=run_with_api, args=(api, conf), kwargs={"exit_on_finished": True}
-    )
-    t.start()
-    try:
-        wait_until_processing_has_started(t, api)
-        logging.info("Checking analyse is waiting")
-        assert (
-            len(api.jobs["thermalRaw"]["trackAndAnalyse"]) == 1
-        ), "thermal worker should only run after audio is finished"
-        assert (
-            len(api.jobs["audio"]["analyse"]) == 0
-        ), "audio worker should be scheduled"
+    run_with_api(api, conf, exit_on_finished=True)
 
-        t.join()
-        assert len(api.finished) == 3, "Finished should have 3 entries"
-        assert api.finished[0]["success"], "Job should of suceeded"
-    except Exception as e:
-        t.join()
-        raise e
-
-
-def wait_until_processing_has_started(thread, api):
-    while True:
-        if api.started or not thread.is_alive():
-            break
-        time.sleep(1)
+    assert len(api.finished) == 3, "Finished should have 3 entries"
+    assert all(f["success"] for f in api.finished), "Jobs should of suceeded"
+    assert api.event_index("start", "audio") is not None, "audio should be scheduled"
+    second_thermal = api.event_index("start", "thermalRaw", nth=1)
+    first_done = api.event_index("done")
+    assert (
+        second_thermal > first_done
+    ), "second thermal should only run after a worker is free"
 
 
 def test_balancing():
-    # 3 thermal recoridngs and no audio, with only 1 thread for audio and 2 for thermal allows all thermals to run borrowing audios worker
-    # audio waits for a thermal rec to finish
+    # 3 thermal recordings and no audio, with 1 worker for audio and 2 for thermal
+    # allows all thermals to run by borrowing audio's worker.
+    # audio recording added afterwards waits for a thermal rec to finish
     conf = processing.Config.load("./tests/processing_test.yaml")
     jobs = {
         "thermalRaw": {
@@ -108,33 +126,30 @@ def test_balancing():
             ],
         },
     }
-
     api = TestAPI(jobs)
-    for rec_type, job in jobs.items():
-        for state, recs in job.items():
-            logging.info("Running %s %s: %s jobs", rec_type, state, len(recs))
-    t = threading.Thread(
-        target=run_with_api, args=(api, conf), kwargs={"exit_on_finished": True}
-    )
+    t = RunThread(api, conf)
     t.start()
     try:
-        time.sleep(2)
-        assert (
-            len(api.jobs["thermalRaw"]["trackAndAnalyse"]) == 0
-        ), "thermal worker should use audio worker slot"
+        wait_for(
+            lambda: len(api.jobs["thermalRaw"]["trackAndAnalyse"]) == 0
+            or not t.is_alive(),
+            message="thermal jobs to be scheduled",
+        )
+        assert t.is_alive(), "run_with_api exited before scheduling thermal jobs"
+        # only add audio once thermals have taken every worker
         jobs["audio"] = {"analyse": [get_audio_rec()]}
+    finally:
+        t.finish()
 
-        time.sleep(2)
-        assert (
-            len(api.jobs["audio"]["analyse"]) == 1
-        ), "audio worker that got added later has to wait for a slot"
-
-        t.join()
-        assert len(api.finished) == 4, "Finished should have 4 entries"
-        assert api.finished[0]["success"], "Job should of suceeded"
-    except Exception as e:
-        t.join()
-        raise e
+    assert len(api.finished) == 4, "Finished should have 4 entries"
+    assert all(f["success"] for f in api.finished), "Jobs should of suceeded"
+    third_thermal = api.event_index("start", "thermalRaw", nth=2)
+    first_done = api.event_index("done")
+    assert third_thermal < first_done, "thermal worker should use audio worker slot"
+    audio_start = api.event_index("start", "audio")
+    assert (
+        audio_start > first_done
+    ), "audio worker that got added later has to wait for a slot"
 
 
 def get_thermal_rec():
@@ -172,7 +187,6 @@ def get_audio_rec():
     return test_audio_1
 
 
-import logging
 import shutil
 import json
 
@@ -188,6 +202,9 @@ class TestAPI:
         self.jobs = jobs
         self.finished = []
         self.started = False
+        # ordered log of ("start", type, id) / ("done", id) / ("failed", id)
+        # so tests can check scheduling order without relying on timing
+        self.events = []
 
     def next_job(self, recording_type, states):
         self.started = True
@@ -198,13 +215,29 @@ class TestAPI:
         jobs = jobs.get(states[0])
         if jobs is None or len(jobs) == 0:
             return None
-        return jobs.pop()
+        job = jobs.pop()
+        self.events.append(("start", recording_type, job["recording"]["id"]))
+        return job
+
+    def event_index(self, kind, recording_type=None, nth=0):
+        """Index in events of the nth event of kind (and recording_type for starts)"""
+        count = 0
+        for i, event in enumerate(self.events):
+            if event[0] != kind:
+                continue
+            if recording_type is not None and event[1] != recording_type:
+                continue
+            if count == nth:
+                return i
+            count += 1
+        return None
 
     def new_id(self):
         TestAPI.id_ += 1
         return TestAPI.id_
 
     def report_failed(self, rec_id, job_key):
+        self.events.append(("failed", rec_id))
         logging.warning("TestAPI Recording %s failed", rec_id)
 
     def report_done(self, recording, newKey=None, newMimeType=None, metadata=None):
@@ -223,6 +256,7 @@ class TestAPI:
         if newKey:
             params["newProcessedFileKey"] = newKey
         logging.debug("TestAPI report_done %s", str(params)[: TestAPI.TRUNCATE_OVER])
+        self.events.append(("done", recording["id"]))
         self.finished.append(params)
 
     def tag_recording(self, recording, label, metadata):

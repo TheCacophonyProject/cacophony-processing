@@ -21,8 +21,17 @@ import logging
 from multiprocessing import Queue
 from logging.handlers import QueueListener, QueueHandler
 
+_queue = None
+_listener = None
+_queue_handler = None
+
 
 def init_master():
+    global _queue, _listener, _queue_handler
+    # idempotent so repeated calls (e.g. in tests) don't stack handlers/threads
+    if _listener is not None:
+        return _queue
+
     q = Queue()
 
     handler = logging.StreamHandler()
@@ -31,7 +40,8 @@ def init_master():
     )
     handler.setLevel(logging.INFO)
 
-    master_logger().addHandler(QueueHandler(q))
+    _queue_handler = QueueHandler(q)
+    master_logger().addHandler(_queue_handler)
 
     ql = QueueListener(q, handler, respect_handler_level=True)
     ql.start()
@@ -41,7 +51,23 @@ def init_master():
     logging.getLogger().handlers = []
     logging.getLogger("botocore").setLevel(logging.ERROR)
 
+    _queue = q
+    _listener = ql
     return q
+
+
+def stop_master():
+    """Flush and stop the log listener thread started by init_master"""
+    global _queue, _listener, _queue_handler
+    if _listener is None:
+        return
+    master_logger().removeHandler(_queue_handler)
+    _listener.stop()
+    _queue.close()
+    _queue.join_thread()
+    _queue = None
+    _listener = None
+    _queue_handler = None
 
 
 def init_worker(q):
