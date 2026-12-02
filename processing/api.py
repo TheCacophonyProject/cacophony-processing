@@ -89,8 +89,9 @@ class API:
                 r.raise_for_status()
                 return r
             except requests.exceptions.RequestException as e:
-                if e.response.status_code != 401 or count >= retries:
-                    raise e
+                status = e.response.status_code if e.response is not None else None
+                if status != 401 or count > retries:
+                    raise
                 self.logger.warn(
                     "Request failed with 401 token should be valid until %s %s",
                     datetime.fromtimestamp(self._expiry),
