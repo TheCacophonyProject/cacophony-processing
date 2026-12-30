@@ -20,6 +20,7 @@ along with this program. If not, see <http://www.gnu.org/licenses/>.
 """
 
 import threading
+import collections
 import contextlib
 import time
 import traceback
@@ -34,6 +35,10 @@ import argparse
 
 SLEEP_SECS = 0.2
 POLL_ERROR_SLEEP_SECS = 5
+# how long to wait for replacement docker instances to become ready
+DOCKER_READY_TIMEOUT_SECS = 300
+# times to retry a job that failed because its docker instance went away
+MAX_DOCKER_RETRIES = 2
 logger = logs.master_logger()
 
 
@@ -211,7 +216,7 @@ def run_with_api(api, conf, exit_on_finished=False):
             continue
 
         done_sleep = False
-        if workers.in_use == 0:
+        if workers.in_use == 0 and not any(p.retries for p in processors):
             if exit_on_finished:
                 logger.info("Finished jobs")
                 workers.pool.stop()
@@ -288,17 +293,22 @@ class DockerInstance:
             compose_yml = yaml.safe_load(file)
         self.name = next(iter(compose_yml["services"].keys()))
         self.cmd = f"docker compose -f {self.compose_file} up --scale {self.name}={self.num_instances} -d"
-        self.instances = []
-        self.restart()
+        self.instances = set()
         self.in_use = []
+        # instances are returned from pool callback threads
+        self.lock = threading.Lock()
+        self.restart()
 
-    def wait_for_ready(self):
-        for instance in self.instances:
+    def wait_for_ready(self, instances=None, timeout=None):
+        start = time.time()
+        for instance in self.instances if instances is None else instances:
             while True:
                 try:
                     ready_output = run_command(f"docker exec {instance} bash ready.sh")
                     break
                 except:
+                    if timeout is not None and time.time() - start > timeout:
+                        raise
                     logger.info(
                         "%s instance %s is not ready waiting 10 seconds",
                         self.compose_file,
@@ -323,7 +333,7 @@ class DockerInstance:
                 run_command(f"docker compose -f {self.compose_file} down")
             except:
                 logger.error("Error stopping instances ", exc_info=True)
-        self.instances = []
+        self.instances = set()
         self.in_use = []
 
     def start(self):
@@ -336,18 +346,49 @@ class DockerInstance:
         self.stop()
         self.start()
 
+    def is_running(self, instance):
+        return instance in self.get_running_instances()
+
+    def ensure_available(self):
+        """Drop free instances that no longer exist, starting replacements if
+        none are left. Raises if no running instance can be made available."""
+        running = set(self.get_running_instances())
+        with self.lock:
+            missing = self.instances - running
+            self.instances -= missing
+            if missing:
+                logger.warning(
+                    "%s instances %s are no longer running", self.name, sorted(missing)
+                )
+            if self.instances:
+                return
+
+        # up without down, so instances which are still running jobs are kept
+        logger.info("No free %s instances, running %s", self.name, self.cmd)
+        run_command(self.cmd)
+        with self.lock:
+            available = set(self.get_running_instances()) - set(self.in_use)
+        if not available:
+            raise RuntimeError(f"No running docker instances of {self.name}")
+        self.wait_for_ready(available, timeout=DOCKER_READY_TIMEOUT_SECS)
+        with self.lock:
+            self.instances |= available
+        logger.info("Using %s instances %s", self.name, sorted(available))
+
     # probably can just cycle through the instances sometimes some will be unlucky
     def get_instance(self):
-        instance = self.instances.pop()
-        self.in_use.append(instance)
+        with self.lock:
+            instance = self.instances.pop()
+            self.in_use.append(instance)
         return instance
 
     def finished(self, instance):
-        if instance in self.in_use:
-            self.in_use.remove(instance)
-        else:
-            logger.warning("In use was missing %s", instance)
-        self.instances.add(instance)
+        with self.lock:
+            if instance in self.in_use:
+                self.in_use.remove(instance)
+            else:
+                logger.warning("In use was missing %s", instance)
+            self.instances.add(instance)
         logger.info("Docker instance %s finished", instance)
 
 
@@ -388,7 +429,14 @@ class Workers:
         return True, 0
 
     def schedule(
-        self, func, processor_id, recording, rawJWT, instance, instance_callback
+        self,
+        func,
+        processor_id,
+        recording,
+        rawJWT,
+        instance,
+        instance_callback,
+        retry_callback=None,
     ):
         if self.in_use < self.total_workers:
             future = self.pool.schedule(
@@ -402,7 +450,10 @@ class Workers:
                 future,
             )
             callback_with_args = functools.partial(
-                on_finish, worker_pool=self, recording_id=recording["id"]
+                on_finish,
+                worker_pool=self,
+                recording_id=recording["id"],
+                retry_callback=retry_callback,
             )
 
             with self.lock:
@@ -441,7 +492,13 @@ class Workers:
         return self.in_use_by_id.get(processor_id, 0)
 
 
-def on_finish(future, worker_pool=None, recording_id=None, recording_type=None):
+def on_finish(
+    future,
+    worker_pool=None,
+    recording_id=None,
+    recording_type=None,
+    retry_callback=None,
+):
     err = None
     try:
         err = future.exception(timeout=0)
@@ -461,6 +518,9 @@ def on_finish(future, worker_pool=None, recording_id=None, recording_type=None):
 
         if instance_callback:
             instance_callback(docker_instance)
+        if err and retry_callback and retry_callback(err):
+            worker_pool.finished(recording_id, processor_id)
+            return
         if err:
             msg = f"processing of {recording_id} failed: {err}"
             tb = getattr(err, "traceback", None)
@@ -517,6 +577,8 @@ class Processor:
         self.thermal_workers = 4
         self.pool.register_processor(self.id, num_workers)
         self.borrowed = []
+        # jobs whose docker instance went away, to be run again
+        self.retries = collections.deque()
 
     def stop(self):
         self.docker_pool.stop()
@@ -527,10 +589,34 @@ class Processor:
 
     def should_poll(self):
         return (
-            self.last_poll_success
+            len(self.retries) > 0
+            or self.last_poll_success
             or self.last_poll is None
             or (time.time() - self.last_poll) > self.no_job_sleep_seconds
         )
+
+    def retry_job(self, job, instance, err):
+        """Queue job to run again if it failed because its docker instance has
+        gone. Returns True if it was queued."""
+        if not isinstance(err, subprocess.CalledProcessError):
+            return False
+        try:
+            if self.docker_pool.is_running(instance):
+                return False
+        except Exception:
+            logger.error("Could not check instance %s", instance, exc_info=True)
+            return False
+        retries = job.get("retries", 0)
+        if retries >= MAX_DOCKER_RETRIES:
+            return False
+        logger.warning(
+            "Docker instance %s has gone, will retry %s: %s",
+            instance,
+            job["recording"]["id"],
+            err,
+        )
+        self.retries.append({**job, "retries": retries + 1})
+        return True
 
     def force_poll(self):
         self.last_poll_success = True
@@ -544,10 +630,19 @@ class Processor:
         if is_full:
             return False
         working = False
-        self.last_poll_success = False
 
+        # check before taking a job, so that jobs aren't failed by missing instances
+        self.docker_pool.ensure_available()
+
+        self.last_poll_success = False
         self.last_poll = time.time()
-        response = self.api.next_job(self.recording_type, self.processing_states)
+        if self.retries:
+            if self.retries[0]["recording"]["id"] in self.pool.in_progress:
+                # on_finish is still cleaning up the failed attempt
+                return False
+            response = self.retries.popleft()
+        else:
+            response = self.api.next_job(self.recording_type, self.processing_states)
         self.last_poll_success = self.last_poll_success or response is not None
         if not response:
             if self.id not in self.pool.spare_workers:
@@ -596,6 +691,7 @@ class Processor:
             rawJWT,
             instance,
             self.docker_pool.finished,
+            functools.partial(self.retry_job, response, instance),
         )
         working = True
         if process_id != self.id:

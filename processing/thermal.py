@@ -62,11 +62,21 @@ def classify_job(api, recording, rawJWT, conf, docker_instance):
         meta_filename = (Path(temp_dir) / DOWNLOAD_FILENAME).with_suffix(".txt")
         if not tracking:
             track_info = api.get_track_info(recording["id"]).get("tracks")
+            tracks = []
             for track in track_info:
+                if track.get("positions") is None:
+                    logger.warning(
+                        "Skipping track %s as it has no positions", track.get("id")
+                    )
+                    continue
                 track["start_s"] = track["start"]
                 track["end_s"] = track["end"]
-                track["positions"] = track["positions"]
-            recording["tracks"] = track_info
+                tracks.append(track)
+            if track_info and not tracks:
+                raise ValueError(
+                    f"None of the {len(track_info)} tracks have positions, recording needs to be re-tracked"
+                )
+            recording["tracks"] = tracks
         with open(str(meta_filename), "w") as f:
             json.dump(recording, f)
 
